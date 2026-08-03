@@ -1,0 +1,80 @@
+name: Dependabot PR Slack Notify (reusable)
+
+# Central, reusable notifier called by every repo's thin stub. It is the ONLY thing that posts
+# a Dependabot PR to Slack (Dependabot / GitHub's native Slack app must not). NOTHING is ever
+# auto-merged and no PR code is checked out or executed — PRs are surfaced to the owning team
+# for manual review and merge.
+#
+# Callers use `pull_request_target` (so the org-level Slack secret is readable on Dependabot
+# PRs) and `secrets: inherit`. See workflow-templates/dependabot-pr-notify.yml.
+#
+# TODO (next phase): map repo -> owning team's Slack group and @-mention them here, from the
+# owner/Slack-group matrix.
+
+on:
+  workflow_call:
+    secrets:
+      DEPENDENCY_AUDIT_SLACK_WEBHOOK:
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: write # only to add a severity label to security PRs
+
+jobs:
+  notify:
+    if: github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@v2
+
+      - name: Post PR to Slack
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SLACK_WEBHOOK_URL: ${{ secrets.DEPENDENCY_AUDIT_SLACK_WEBHOOK }}
+          REPO: ${{ github.repository }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+          DEPS: ${{ steps.meta.outputs.dependency-names }}
+          PREV: ${{ steps.meta.outputs.previous-version }}
+          NEW: ${{ steps.meta.outputs.new-version }}
+          GHSA: ${{ steps.meta.outputs.ghsa-id }}
+          CVSS: ${{ steps.meta.outputs.cvss }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SLACK_WEBHOOK_URL:-}" ]; then
+            echo "::warning::DEPENDENCY_AUDIT_SLACK_WEBHOOK not set — skipping Slack post"
+            exit 0
+          fi
+
+          # semver bucket: major | minor | patch (fallback: update)
+          bump="${UPDATE_TYPE##*semver-}"; [ -z "$bump" ] && bump="update"
+
+          # Security context (policy 2c). Empty GHSA => routine currency update.
+          sec=""
+          if [ -n "${GHSA:-}" ]; then
+            c="${CVSS:-0}"; [ -z "$c" ] && c=0
+            band=$(awk -v s="$c" 'BEGIN{
+              if (s>=10.0) print "Critical|24 hours";
+              else if (s>=9.0) print "Very High|72 hours";
+              else if (s>=7.0) print "High|7 days";
+              else if (s>=4.0) print "Medium|30 days";
+              else print "Low|90 days" }')
+            sev="${band%%|*}"; sla="${band##*|}"
+            sec=$'\n'":rotating_light: *${sev}* security update — CVSS ${c}, remediate within *${sla}* per policy"
+            label="security-sla-$(echo "$sev" | tr '[:upper:] ' '[:lower:]-')"
+            gh label create "$label" --color B60205 --force >/dev/null 2>&1 || true
+            gh pr edit "$PR_NUMBER" --add-label "$label" >/dev/null 2>&1 || true
+          fi
+
+          ver=""
+          [ -n "${PREV:-}" ] && [ -n "${NEW:-}" ] && ver=" \`${PREV}\` → \`${NEW}\`"
+
+          text=":package: *Dependabot PR* in \`${REPO}\` — [${bump}] ${DEPS}${ver}${sec}"$'\n'"<${PR_URL}|#${PR_NUMBER}: ${PR_TITLE}> — needs review & merge (not auto-merged)"
+
+          jq -n --arg t "$text" '{text: $t}' \
+            | curl -sf -X POST -H 'Content-type: application/json' --data @- "$SLACK_WEBHOOK_URL"

@@ -1,0 +1,6 @@
+{
+  "_comment": "Repos the central compliance audit runs against. Add repo names (without owner) to onboard them. The pilot starts with api; expand as the phased rollout proceeds. Leave as-is or override per-run via the workflow_dispatch `repos` input.",
+  "repos": [
+    "api"
+  ]
+}

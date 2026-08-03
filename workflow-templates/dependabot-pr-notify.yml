@@ -1,0 +1,20 @@
+# Thin per-repo stub. All logic lives in the central reusable workflow
+# (LendioDevs/.github). Update once there and every repo picks it up.
+# Requires the org-level secret DEPENDENCY_AUDIT_SLACK_WEBHOOK (visibility: all repos).
+name: Dependabot PR Slack Notify
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+# pull_request_target is required so the org Slack secret is readable on Dependabot PRs.
+# The reusable workflow never checks out or runs PR code.
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  notify:
+    if: ${{ github.actor == 'dependabot[bot]' }}
+    uses: LendioDevs/.github/.github/workflows/dependabot-pr-notify.yml@main
+    secrets: inherit

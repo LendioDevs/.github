@@ -1,0 +1,118 @@
+name: Dependency Compliance Audit (org)
+
+# Central, scheduled compliance audit that runs against MANY repos from ONE place — no per-repo
+# file. For each target repo it checks language/framework EOL (endoflife.date), package currency
+# (2b), and open-CVE SLA breaches (Dependabot alerts) against the single central policy in
+# dependency-automation/dependency-policy.md, upserts a tracking issue in that repo, and posts
+# Slack only when something is breached or due soon.
+#
+# Detection is data-driven (Dependabot alerts API, endoflife.date, lockfiles); Claude does only
+# the classification + SLA math, so results are reproducible enough for SOC 2 evidence.
+#
+# Target repos come from dependency-automation/repos.json (or the workflow_dispatch `repos`
+# input). Cross-repo access needs an org token — see dependency-automation/README.md.
+
+on:
+  schedule:
+    - cron: "0 13 * * 1-5" # 13:00 UTC (~7am MT), weekdays
+  workflow_dispatch:
+    inputs:
+      repos:
+        description: "Comma-separated repo names to audit (overrides repos.json)"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-audit-org
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      repos: ${{ steps.list.outputs.repos }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        env:
+          INPUT_REPOS: ${{ github.event.inputs.repos }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_REPOS:-}" ]; then
+            json=$(echo "$INPUT_REPOS" | tr ',' '\n' | tr -d ' ' | grep -v '^$' | jq -R . | jq -sc .)
+          else
+            json=$(jq -c '.repos' dependency-automation/repos.json)
+          fi
+          echo "repos=$json" >> "$GITHUB_OUTPUT"
+          echo "Auditing: $json"
+
+  audit:
+    needs: discover
+    if: needs.discover.outputs.repos != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        repo: ${{ fromJson(needs.discover.outputs.repos) }}
+    steps:
+      - name: Checkout central policy
+        uses: actions/checkout@v4
+        with:
+          path: _central
+
+      - name: Checkout ${{ matrix.repo }}
+        uses: actions/checkout@v4
+        with:
+          repository: LendioDevs/${{ matrix.repo }}
+          token: ${{ secrets.DEPENDENCY_AUDIT_GH_TOKEN }}
+          path: _target
+
+      - name: Audit ${{ matrix.repo }}
+        uses: anthropics/claude-code-action@v1
+        env:
+          GH_TOKEN: ${{ secrets.DEPENDENCY_AUDIT_GH_TOKEN }}
+          SLACK_WEBHOOK_URL: ${{ secrets.DEPENDENCY_AUDIT_SLACK_WEBHOOK }}
+          REPO: LendioDevs/${{ matrix.repo }}
+        with:
+          anthropic_api_key: ${{ secrets.DEPENDENCY_AUDIT_ANTHROPIC_KEY }}
+          claude_args: '--allowedTools "Bash,Read,Glob,Grep" --max-turns 40'
+          prompt: |
+            Audit the repository "$REPO" against Lendio's Dependency Versioning & Vulnerability
+            Remediation Standard. Do NOT modify any code.
+
+            The policy is at _central/dependency-automation/dependency-policy.md — read it FIRST
+            and treat it as the source of truth for every threshold and SLA. The target repo's
+            files are checked out under _target/.
+
+            Gather REAL data — never guess a version or a CVSS score:
+            1. Detect language/framework. Look in _target for manifests: composer.json /
+               composer.lock (PHP/Laravel), package.json / lockfile (Node and Angular / Vue /
+               NestJS), Dockerfile, etc. Determine the actual major versions in use.
+            2. EOL status: query the matching https://endoflife.date/api/<product>.json feeds for
+               each language/framework found. Decide whether each in-use version is on an
+               actively-supported N or N-1 track (policy 2a). The compliant target is N or N-1,
+               NOT necessarily the newest N.
+            3. Open advisories: `gh api repos/$REPO/dependabot/alerts --paginate -f state=open`.
+               Capture package, CVSS score, severity, created_at for each.
+            4. Currency backlog: `gh pr list --repo $REPO --search "author:app/dependabot" --state open`
+               — packages already behind the 2b target. Never treat a version with an open
+               advisory as the compliant target.
+
+            Classify:
+            - 2a: flag any EOL or worse-than-N-1 language/framework.
+            - 2b: note packages behind the "latest compatible, >14 days old, no CVE" target.
+            - 2c: map each advisory's CVSS to its severity band, compute the SLA due date
+              (created_at + window), and flag anything already BREACHED or due within 48h.
+
+            Publish results into the TARGET repo ($REPO):
+            - Ensure a `dependency-compliance` label exists
+              (`gh label create dependency-compliance --repo $REPO --color FBCA04 --force`).
+            - Upsert a single tracking issue titled exactly "Dependency Compliance Audit"
+              (`gh issue list --repo $REPO --search "Dependency Compliance Audit in:title" --state open`;
+              edit its body if found, else create it with the label). Body = a compliance summary
+              table + a prioritized, SLA-sorted action list with due dates.
+            - If SLACK_WEBHOOK_URL is non-empty AND there is >= 1 breached or due-within-48h item,
+              POST a short summary (with the issue link) via curl. Otherwise do NOT post to Slack.

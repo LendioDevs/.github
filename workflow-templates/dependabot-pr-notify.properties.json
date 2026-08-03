@@ -1,0 +1,7 @@
+{
+  "name": "Dependabot PR Slack Notify",
+  "description": "Posts every Dependabot PR to Slack via the central LendioDevs reusable workflow. No auto-merge, no code changes. Requires the org secret DEPENDENCY_AUDIT_SLACK_WEBHOOK.",
+  "iconName": "octicon dependabot",
+  "categories": ["Automation", "Dependency management"],
+  "filePatterns": ["\\.github/dependabot\\.yml$"]
+}
