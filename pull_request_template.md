@@ -4,9 +4,9 @@
 
 ---
 
-### Linked Jira Tickets
+### Linked Tickets
 
-[PROJECT-123](url)
+[TICKET-123](url)
 
 ---
 
